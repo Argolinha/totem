@@ -64,7 +64,7 @@ class Settings:
 
     AI_PROVIDER: str = os.getenv(
         "AI_PROVIDER",
-        "local"
+        "auto"
     )
 
     # ------------------------------------------------------------
@@ -106,8 +106,20 @@ class Settings:
 
     FAL_FLUX_MODEL: str = os.getenv(
         "FAL_FLUX_MODEL",
-        "fal-ai/flux/dev"
+        "fal-ai/flux-pro/kontext"
     )
+
+    # Krea (FLUX.1 Krea image-to-image, servido pela fal.ai com a mesma FAL_KEY)
+    FAL_KREA_MODEL: str = os.getenv(
+        "FAL_KREA_MODEL",
+        "fal-ai/flux/krea/image-to-image"
+    )
+
+    # 0.0-1.0: quanto menor, mais fiel ao rosto original
+    AI_IDENTITY_STRENGTH: float = float(os.getenv(
+        "AI_IDENTITY_STRENGTH",
+        "0.35"
+    ))
 
     # ------------------------------------------------------------
     # InsightFace

@@ -20,7 +20,7 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 # Cadeia de fallback usada quando AI_PROVIDER="auto"
-DEFAULT_CHAIN = ["fal", "insightface", "openai", "stability", "local"]
+DEFAULT_CHAIN = ["krea", "openai", "fal", "stability"]
 
 
 def has_internet_connection(host: str = "8.8.8.8", port: int = 53, timeout: float = 2.0) -> bool:
@@ -59,22 +59,11 @@ def _queue_url(value):
     return value
 
 
-def generate_with_fal(image: Image.Image, efeito: dict) -> Image.Image:
-    if not settings.FAL_KEY:
-        raise RuntimeError("Configure FAL_KEY no backend/.env para usar os efeitos de IA.")
-    model = settings.FAL_FLUX_MODEL.strip()
-    # Modelos antigos de geração não implementam a edição de retrato esperada.
-    if model in ("", "fal-ai/flux/dev", "fal-ai/flux-pro"):
-        model = "fal-ai/flux-pro/kontext"
-    if model not in ("fal-ai/flux-pro/kontext", "fal-ai/flux-pro/kontext/max"):
-        raise RuntimeError("Configure FAL_FLUX_MODEL=fal-ai/flux-pro/kontext para editar a foto capturada.")
-    buf = io.BytesIO()
-    ImageOps.exif_transpose(image).convert("RGB").save(buf, format="JPEG", quality=92)
-    data_uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
-    payload = {"image_url": data_uri, "prompt": _portrait_prompt(efeito), "num_images": 1, "output_format": "jpeg"}
+def _fal_run(model: str, payload: dict, label: str) -> Image.Image:
+    """Executa um modelo na fila da fal.ai e devolve a imagem resultante."""
     headers = {"Authorization": f"Key {settings.FAL_KEY}"}
     timeout = httpx.Timeout(30.0, connect=15.0)
-    logger.info("Gerando efeito %s via fal.ai, modelo %s", efeito["name"], model)
+    logger.info("Gerando efeito %s via fal.ai, modelo %s", label, model)
     with httpx.Client(timeout=timeout, follow_redirects=True) as client:
         try:
             response = client.post(f"https://queue.fal.run/{model}", json=payload, headers=headers)
@@ -114,6 +103,41 @@ def generate_with_fal(image: Image.Image, efeito: dict) -> Image.Image:
             raise RuntimeError("A conexão com a fal.ai demorou demais. Confira a solicitação no painel antes de refazer.") from exc
         except httpx.RequestError as exc:
             raise RuntimeError("Não foi possível conectar à fal.ai. Confira a internet do computador.") from exc
+
+
+def _image_data_uri(image: Image.Image) -> str:
+    buf = io.BytesIO()
+    ImageOps.exif_transpose(image).convert("RGB").save(buf, format="JPEG", quality=92)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+
+
+def generate_with_krea(image: Image.Image, efeito: dict) -> Image.Image:
+    """Provedor principal: FLUX Krea (image-to-image) servido pela fal.ai."""
+    if not settings.FAL_KEY:
+        raise RuntimeError("Configure FAL_KEY no backend/.env para usar o Krea.")
+    payload = {
+        "image_url": _image_data_uri(image),
+        "prompt": _portrait_prompt(efeito),
+        # Baixo = preserva mais o rosto original; alto = mais estilizado.
+        "strength": settings.AI_IDENTITY_STRENGTH,
+        "num_images": 1,
+        "output_format": "jpeg",
+    }
+    return _fal_run(settings.FAL_KREA_MODEL.strip(), payload, efeito["name"])
+
+
+def generate_with_fal(image: Image.Image, efeito: dict) -> Image.Image:
+    """FLUX Kontext (edição de retrato) via fal.ai - alternativa ao Krea."""
+    if not settings.FAL_KEY:
+        raise RuntimeError("Configure FAL_KEY no backend/.env para usar os efeitos de IA.")
+    model = settings.FAL_FLUX_MODEL.strip()
+    # Modelos antigos de geração não implementam a edição de retrato esperada.
+    if model in ("", "fal-ai/flux/dev", "fal-ai/flux-pro"):
+        model = "fal-ai/flux-pro/kontext"
+    if model not in ("fal-ai/flux-pro/kontext", "fal-ai/flux-pro/kontext/max"):
+        raise RuntimeError("Configure FAL_FLUX_MODEL=fal-ai/flux-pro/kontext para editar a foto capturada.")
+    payload = {"image_url": _image_data_uri(image), "prompt": _portrait_prompt(efeito), "num_images": 1, "output_format": "jpeg"}
+    return _fal_run(model, payload, efeito["name"])
 
 
 def _portrait_prompt(efeito):
@@ -239,8 +263,15 @@ def generate_with_openai(image: Image.Image, efeito: dict) -> Image.Image:
         "size": "1024x1024",
         "n": 1,
     }
+    if settings.OPENAI_IMAGE_MODEL.startswith("gpt-image"):
+        # Mantém o rosto/identidade da foto capturada o mais fiel possível.
+        data["input_fidelity"] = "high"
     with httpx.Client(timeout=240.0) as client:
         resp = client.post("https://api.openai.com/v1/images/edits", data=data, files=files, headers=headers)
+        if resp.status_code in (401, 403):
+            raise RuntimeError("A OpenAI recusou a chave ou o acesso ao modelo de imagem. Confira OPENAI_API_KEY e a verificação da organização.")
+        if resp.status_code == 429:
+            raise RuntimeError("A OpenAI recusou por limite de uso ou falta de saldo.")
         resp.raise_for_status()
         result = resp.json()
         b64 = result["data"][0]["b64_json"]
@@ -317,6 +348,7 @@ def generate_with_local(image: Image.Image, efeito: dict) -> Image.Image:
 
 
 PROVIDER_FUNCTIONS = {
+    "krea": generate_with_krea,
     "fal": generate_with_fal,
     "insightface": generate_with_insightface,
     "openai": generate_with_openai,
@@ -325,19 +357,28 @@ PROVIDER_FUNCTIONS = {
 }
 
 
+# Provedores principais: Krea (via fal.ai) e OpenAI. Os demais são reserva.
+AUTO_ORDER = ["krea", "openai", "fal", "stability"]
+
+
 def _resolve_chain(efeito: dict) -> List[str]:
     provider = settings.AI_PROVIDER.strip().lower()
-    keys = {"fal": settings.FAL_KEY, "openai": settings.OPENAI_API_KEY, "stability": settings.STABILITY_API_KEY}
+    keys = {
+        "krea": settings.FAL_KEY,
+        "fal": settings.FAL_KEY,
+        "openai": settings.OPENAI_API_KEY,
+        "stability": settings.STABILITY_API_KEY,
+    }
     if provider in ("auto", "mock"):
-        preferred = efeito.get("provider_preferido")
-        order = [preferred] + ["fal", "openai", "stability"] if preferred else ["fal", "openai", "stability"]
+        preferred = (efeito.get("provider_preferido") or "").strip().lower()
+        order = ([preferred] if preferred in keys else []) + AUTO_ORDER
         chain = list(dict.fromkeys(p for p in order if keys.get(p)))
     elif provider in keys:
         chain = [provider] if keys[provider] else []
     else:
-        raise RuntimeError("Os efeitos exigem IA na nuvem. Configure AI_PROVIDER=fal e FAL_KEY no backend/.env.")
+        raise RuntimeError("Os efeitos exigem IA na nuvem. Configure AI_PROVIDER=auto (Krea + OpenAI) no backend/.env.")
     if not chain:
-        raise RuntimeError("Nenhum provedor de IA está configurado. Configure AI_PROVIDER=fal e FAL_KEY no backend/.env.")
+        raise RuntimeError("Nenhum provedor de IA está configurado. Configure FAL_KEY (Krea) e/ou OPENAI_API_KEY no backend/.env.")
     return chain
 
 
