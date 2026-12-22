@@ -453,19 +453,25 @@ def ensure_ai_configured(efeito):
     _resolve_chain(efeito)
 
 
+def _describe_error(exc: Exception) -> str:
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}: {exc.response.text[:200]}"
+    return str(exc) or type(exc).__name__
+
+
 def generate_single_variation(image: Image.Image, efeito: dict, online: bool = True) -> Tuple[Image.Image, str]:
     # Falha explicitamente: nunca devolve um filtro local como se fosse IA.
     chain = _resolve_chain(efeito)
-    last_error = None
+    errors: List[str] = []
     for provider in chain:
         try:
+            logger.info("Tentando provedor %s para o efeito %s", provider, efeito["name"])
             return PROVIDER_FUNCTIONS[provider](image, efeito), provider
         except Exception as exc:
-            last_error = exc
-            logger.warning("Falha na geração do efeito %s pelo provedor %s (%s)", efeito["name"], provider, type(exc).__name__)
-    if isinstance(last_error, RuntimeError):
-        raise last_error
-    raise RuntimeError("O provedor de IA não concluiu a geração. Confira a chave, o saldo e a conexão.") from last_error
+            detail = _describe_error(exc)
+            errors.append(f"{provider}: {detail}")
+            logger.warning("Falha no efeito %s pelo provedor %s: %s", efeito["name"], provider, detail)
+    raise RuntimeError("Nenhum provedor de IA concluiu a geração. " + " | ".join(errors))
 
 
 def _sanitize_filename(name: str) -> str:
