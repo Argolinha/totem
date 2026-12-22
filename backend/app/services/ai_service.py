@@ -20,7 +20,7 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 # Cadeia de fallback usada quando AI_PROVIDER="auto"
-DEFAULT_CHAIN = ["krea", "openai", "fal", "stability"]
+DEFAULT_CHAIN = ["krea", "openai", "fal_krea", "fal"]
 
 
 def has_internet_connection(host: str = "8.8.8.8", port: int = 53, timeout: float = 2.0) -> bool:
@@ -111,8 +111,8 @@ def _image_data_uri(image: Image.Image) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
 
 
-def generate_with_krea(image: Image.Image, efeito: dict) -> Image.Image:
-    """Provedor principal: FLUX Krea (image-to-image) servido pela fal.ai."""
+def generate_with_fal_krea(image: Image.Image, efeito: dict) -> Image.Image:
+    """FLUX Krea (image-to-image) servido pela fal.ai (usa FAL_KEY)."""
     if not settings.FAL_KEY:
         raise RuntimeError("Configure FAL_KEY no backend/.env para usar o Krea.")
     payload = {
@@ -124,6 +124,70 @@ def generate_with_krea(image: Image.Image, efeito: dict) -> Image.Image:
         "output_format": "jpeg",
     }
     return _fal_run(settings.FAL_KREA_MODEL.strip(), payload, efeito["name"])
+
+
+KREA_API = "https://api.krea.ai"
+
+
+def _krea_error(response):
+    if response.status_code in (401, 403):
+        return RuntimeError("O Krea recusou a chave ou o acesso ao modelo. Confira KREA_API_KEY.")
+    if response.status_code in (402, 429):
+        return RuntimeError("O Krea recusou por falta de créditos (compute units) ou limite de uso.")
+    return RuntimeError(f"O Krea retornou HTTP {response.status_code}: {response.text[:200]}")
+
+
+def generate_with_krea(image: Image.Image, efeito: dict) -> Image.Image:
+    """Provedor principal: API nativa do Krea.ai (envia a foto, gera, consulta o job)."""
+    key = settings.KREA_API_KEY.strip()
+    if not key or not settings.KREA_ENABLED:
+        raise RuntimeError("Configure KREA_API_KEY (e KREA_ENABLED=true) no backend/.env.")
+    model = settings.KREA_IMAGE_MODEL.strip().strip("/")
+    headers = {"Authorization": f"Bearer {key}"}
+    buf = io.BytesIO()
+    ImageOps.exif_transpose(image).convert("RGB").save(buf, format="JPEG", quality=92)
+    logger.info("Gerando efeito %s via Krea, modelo %s", efeito["name"], model)
+    with httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0), follow_redirects=True) as client:
+        try:
+            up = client.post(f"{KREA_API}/files", headers=headers,
+                             files={"file": ("original.jpg", buf.getvalue(), "image/jpeg")})
+            if up.is_error:
+                raise _krea_error(up)
+            file_ref = up.json().get("content_url") or up.json()["uri"]
+            payload = {
+                "prompt": _portrait_prompt(efeito),
+                "image_urls": [file_ref],
+                "resolution": settings.KREA_RESOLUTION,
+                "aspect_ratio": "3:4" if image.height > image.width else ("4:3" if image.width > image.height else "1:1"),
+            }
+            job = client.post(f"{KREA_API}/generate/{model}", headers=headers, json=payload)
+            if job.is_error:
+                raise _krea_error(job)
+            job_id = job.json()["job_id"]
+            deadline = time.monotonic() + 240
+            while True:
+                r = client.get(f"{KREA_API}/jobs/{job_id}", headers=headers)
+                if r.is_error:
+                    raise _krea_error(r)
+                data = r.json()
+                status = data.get("status")
+                if status == "completed":
+                    break
+                if status in ("failed", "cancelled"):
+                    raise RuntimeError("O Krea não concluiu a geração da imagem.")
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("O Krea excedeu o tempo de espera.")
+                time.sleep(2)
+            urls = (data.get("result") or {}).get("urls") or []
+            if not urls or not isinstance(urls[0], str) or urlparse(urls[0]).scheme != "https":
+                raise RuntimeError("O Krea não retornou uma imagem válida.")
+            downloaded = client.get(urls[0])
+            downloaded.raise_for_status()
+            return Image.open(io.BytesIO(downloaded.content)).convert("RGB")
+        except httpx.TimeoutException as exc:
+            raise RuntimeError("A conexão com o Krea demorou demais.") from exc
+        except httpx.RequestError as exc:
+            raise RuntimeError("Não foi possível conectar ao Krea. Confira a internet.") from exc
 
 
 def generate_with_fal(image: Image.Image, efeito: dict) -> Image.Image:
@@ -349,6 +413,7 @@ def generate_with_local(image: Image.Image, efeito: dict) -> Image.Image:
 
 PROVIDER_FUNCTIONS = {
     "krea": generate_with_krea,
+    "fal_krea": generate_with_fal_krea,
     "fal": generate_with_fal,
     "insightface": generate_with_insightface,
     "openai": generate_with_openai,
@@ -358,13 +423,15 @@ PROVIDER_FUNCTIONS = {
 
 
 # Provedores principais: Krea (via fal.ai) e OpenAI. Os demais são reserva.
-AUTO_ORDER = ["krea", "openai", "fal", "stability"]
+# Stability fica fora do auto (endpoint antigo retorna 410); use AI_PROVIDER=stability se quiser.
+AUTO_ORDER = ["krea", "openai", "fal_krea", "fal"]
 
 
 def _resolve_chain(efeito: dict) -> List[str]:
     provider = settings.AI_PROVIDER.strip().lower()
     keys = {
-        "krea": settings.FAL_KEY,
+        "krea": settings.KREA_API_KEY.strip() if settings.KREA_ENABLED else "",
+        "fal_krea": settings.FAL_KEY,
         "fal": settings.FAL_KEY,
         "openai": settings.OPENAI_API_KEY,
         "stability": settings.STABILITY_API_KEY,
@@ -378,7 +445,7 @@ def _resolve_chain(efeito: dict) -> List[str]:
     else:
         raise RuntimeError("Os efeitos exigem IA na nuvem. Configure AI_PROVIDER=auto (Krea + OpenAI) no backend/.env.")
     if not chain:
-        raise RuntimeError("Nenhum provedor de IA está configurado. Configure FAL_KEY (Krea) e/ou OPENAI_API_KEY no backend/.env.")
+        raise RuntimeError("Nenhum provedor de IA está configurado. Configure KREA_API_KEY e/ou OPENAI_API_KEY (ou FAL_KEY) no backend/.env.")
     return chain
 
 
