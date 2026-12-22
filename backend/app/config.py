@@ -74,7 +74,7 @@ class Settings:
     OPENAI_API_KEY: str = os.getenv(
         "OPENAI_API_KEY",
         ""
-    )
+    ).strip()
 
     OPENAI_TEXT_MODEL: str = os.getenv(
         "OPENAI_TEXT_MODEL",
@@ -96,13 +96,29 @@ class Settings:
     )
 
     # ------------------------------------------------------------
+    # Krea.ai (API nativa) - provedor principal
+    # ------------------------------------------------------------
+
+    KREA_API_KEY: str = os.getenv("KREA_API_KEY", "").strip()
+
+    KREA_IMAGE_MODEL: str = os.getenv("KREA_IMAGE_MODEL", "image/krea/krea-3").strip()
+
+    # 1K | 2K | 4K (maior = mais caro e mais lento)
+    KREA_RESOLUTION: str = os.getenv("KREA_RESOLUTION", "1K").strip()
+
+    KREA_ENABLED: bool = (
+        os.getenv("KREA_ENABLED", "true").lower()
+        in ("true", "1", "yes", "on")
+    )
+
+    # ------------------------------------------------------------
     # fal.ai
     # ------------------------------------------------------------
 
     FAL_KEY: str = os.getenv(
         "FAL_KEY",
         ""
-    )
+    ).strip()
 
     FAL_FLUX_MODEL: str = os.getenv(
         "FAL_FLUX_MODEL",
